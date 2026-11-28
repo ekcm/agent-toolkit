@@ -53,18 +53,29 @@ export const FINDINGS_SCHEMA = {
 export const INPUT_DIR = '.review-input'
 
 export type PromptFacts = {
-  pr: number
+  // A PR number, or null for a branch with no PR.
+  pr: number | null
+  branch: string | null
   headSha: string
   baseRef: string
   mergeBase: string
 }
 
+function opening(facts: PromptFacts): string {
+  const where = `the base branch is origin/${facts.baseRef}, merge-base ${facts.mergeBase.slice(0, 7)}`
+  if (facts.pr !== null) {
+    return `Review pull request #${facts.pr} in this repository. It is checked out at the PR head (commit ${facts.headSha.slice(0, 7)}); ${where}.`
+  }
+  return `Review the changes on branch ${facts.branch} in this repository. It has no pull request yet: treat the branch as the PR, and its diff against the merge-base as the PR's diff. It is checked out at the branch head (commit ${facts.headSha.slice(0, 7)}); ${where}.`
+}
+
 export function reviewPrompt(facts: PromptFacts): string {
-  return `Review pull request #${facts.pr} in this repository. It is checked out at the PR head (commit ${facts.headSha.slice(0, 7)}); the base branch is origin/${facts.baseRef}, merge-base ${facts.mergeBase.slice(0, 7)}.
+  const saved = facts.pr !== null ? 'The PR metadata and diff are' : 'The branch metadata (commits, files) and diff are'
+  return `${opening(facts)}
 
 Use the review-pull-request skill and apply its full review: every phase and all 11 review dimensions, including the duplication search across the repo.
 
-The PR metadata and diff are already saved in ${INPUT_DIR}/pr.json and ${INPUT_DIR}/pr.diff. Use those instead of gh or any network access. Use git and file reads for everything else. The ${INPUT_DIR}/ folder is review input, not part of the PR.
+${saved} already saved in ${INPUT_DIR}/pr.json and ${INPUT_DIR}/pr.diff. Use those instead of gh or any network access. Use git and file reads for everything else. The ${INPUT_DIR}/ folder is review input, not part of the change.
 
 This is a read-only review. Do not create, modify or delete any files, and do not install dependencies or run tests or builds.
 

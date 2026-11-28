@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { Finding, ReviewOutput } from '../types'
-import { buildGroups, combinedMarkdown, conflictCandidates, countGroups, linePairs, parseMatchReply } from './reconcile'
+import { buildGroups, conflictCandidates, countGroups, linePairs, parseMatchReply } from './reconcile'
 import { readClaudeEvent, readCodexEvent, lineSplitter, unwrapShell } from './stream'
 
 // Trimmed from a real run of both reviewers on ekcm/Muse#19.
@@ -91,12 +91,6 @@ describe('buildGroups', () => {
 
   test('the agreed severity is the higher of the two', async () => {
     expect(groups.find(g => g.claude.includes('F11'))?.severity).toBe('major')
-  })
-
-  test('conflicts come first in the combined report', async () => {
-    const text = combinedMarkdown(claude, codex, groups)
-    expect(text.indexOf('✗ Conflicts')).toBeLessThan(text.indexOf('⇄ Both agree'))
-    expect(text).toContain('Codex checked this and found it fine:')
   })
 })
 

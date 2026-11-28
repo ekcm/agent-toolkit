@@ -7,12 +7,14 @@ import type {
 import {
   applyRoundOne, applyRoundTwo, closeOpen, DEBATE_SCHEMA, debateItems, other, readReplies, roundOnePrompt, roundTwoPrompt,
 } from './debate'
+import { combinedMarkdown } from './combined'
 import {
-  buildGroups, combinedMarkdown, conflictCandidates, linePairs, MATCH_SYSTEM, matchPrompt, parseMatchReply,
+  buildGroups, conflictCandidates, linePairs, MATCH_SYSTEM, matchPrompt, parseMatchReply,
 } from './reconcile'
 import type { Conflict, Pair } from './reconcile'
 import { CLAUDE_ALLOWED_TOOLS, CLAUDE_DISALLOWED_TOOLS, FINDINGS_SCHEMA, INPUT_DIR, reviewPrompt } from './review-spec'
 import { isReviewOutput, lineSplitter, readClaudeEvent, readCodexEvent } from './stream'
+import { branchSlug, targetLabel, targetSubject } from './target'
 import { detectSteps, evidence, summarize, tailOf } from './verify'
 import { Board, Detail, notifyText } from './view'
 
@@ -23,6 +25,8 @@ const AGENTS: AgentName[] = ['claude', 'codex']
 const MATCH_MODEL = 'sonnet'
 const STEP_TIMEOUT_MS = 600_000
 const TRUSTED_KEY = 'trusted-repos'
+// Reviews removed from the panel, so they are not restored from disk again.
+const HIDDEN_KEY = 'hidden-reviews'
 
 const reviews = atom({ plugin: 'pr-review-board', key: 'reviews' } as const, [] as Review[])
 const view = atom({ plugin: 'pr-review-board', key: 'view' } as const, { selected: null, tab: 'combined' } as BoardView)
@@ -97,11 +101,24 @@ async function decideTrust($: $, root: string, meta: { isCrossRepository?: boole
   return { nameWithOwner: repo.nameWithOwner, isTrusted: isRepoTrusted && isBranchTrusted }
 }
 
-// Fetches the PR into refs/pr-review/<n>, checks it out as a detached
-// worktree, saves the PR's metadata and diff for both reviewers, and answers
-// the prompt they are given.
-async function prepare($: $, review: Review): Promise<string> {
-  const { repoRoot: root, pr } = review
+// Replaces any earlier checkout of this review with a detached worktree at ref.
+async function checkOut($: $, root: string, worktree: string, ref: string) {
+  if (await $.fs.exists(worktree)) {
+    await $.process.run(['git', '-C', root, 'worktree', 'remove', '--force', worktree])
+  }
+  await $.process.run(['git', '-C', root, 'worktree', 'prune'])
+  await run($, ['git', '-C', root, 'worktree', 'add', '--detach', worktree, ref], undefined, 300_000)
+}
+
+// Checks out what is under review, saves its metadata and diff for both
+// reviewers, and answers the prompt they are given.
+function prepare($: $, review: Review): Promise<string> {
+  return review.branch !== null ? prepareBranch($, review, review.branch, review.base!) : preparePr($, review, review.pr!)
+}
+
+// Fetches the PR into refs/pr-review/<n> and checks it out.
+async function preparePr($: $, review: Review, pr: number): Promise<string> {
+  const root = review.repoRoot
   const meta = JSON.parse(await run($, ['gh', 'pr', 'view', String(pr), '--json',
     'number,title,body,author,url,baseRefName,headRefName,headRefOid,additions,deletions,changedFiles,files,commits,isCrossRepository,headRepositoryOwner'], root))
   const trust = await decideTrust($, root, meta)
@@ -112,17 +129,59 @@ async function prepare($: $, review: Review): Promise<string> {
     await run($, ['git', '-C', root, 'fetch', '--quiet', 'origin',
       `+refs/pull/${pr}/head:refs/pr-review/${pr}`,
       `+refs/heads/${meta.baseRefName}:refs/remotes/origin/${meta.baseRefName}`], undefined, 300_000)
-    if (await $.fs.exists(review.worktree)) {
-      await $.process.run(['git', '-C', root, 'worktree', 'remove', '--force', review.worktree])
-    }
-    await $.process.run(['git', '-C', root, 'worktree', 'prune'])
-    await run($, ['git', '-C', root, 'worktree', 'add', '--detach', review.worktree, `refs/pr-review/${pr}`], undefined, 300_000)
+    await checkOut($, root, review.worktree, `refs/pr-review/${pr}`)
   })
 
   const mergeBase = await run($, ['git', '-C', review.worktree, 'merge-base', 'HEAD', `origin/${meta.baseRefName}`])
   await $.fs.write(`${review.worktree}/${INPUT_DIR}/pr.json`, JSON.stringify(meta, null, 2))
   await $.fs.write(`${review.worktree}/${INPUT_DIR}/pr.diff`, diff)
-  return reviewPrompt({ pr, headSha: meta.headRefOid, baseRef: meta.baseRefName, mergeBase })
+  return reviewPrompt({ pr, branch: null, headSha: meta.headRefOid, baseRef: meta.baseRefName, mergeBase })
+}
+
+// Pins the branch's head in refs/pr-review/branch-<name> and checks it out.
+// The local branch wins, so commits not pushed yet are reviewed; a branch only
+// on origin is fetched. Uncommitted changes are not part of the review.
+async function prepareBranch($: $, review: Review, branch: string, base: string): Promise<string> {
+  const root = review.repoRoot
+  const ref = `refs/pr-review/${branchSlug(branch)}`
+  await inRepoQueue(root, async () => {
+    // Offline, the last fetched copy of the base will do.
+    await $.process.run(['git', '-C', root, 'fetch', '--quiet', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], { timeoutMs: 300_000 })
+    const local = await $.process.run(['git', '-C', root, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`])
+    if (local.exitCode === 0) await run($, ['git', '-C', root, 'update-ref', ref, local.stdout.trim()])
+    else await run($, ['git', '-C', root, 'fetch', '--quiet', 'origin', `+refs/heads/${branch}:${ref}`], undefined, 300_000)
+    await checkOut($, root, review.worktree, ref)
+  })
+
+  const tree = review.worktree
+  const headSha = await run($, ['git', '-C', tree, 'rev-parse', 'HEAD'])
+  const mergeBase = await run($, ['git', '-C', tree, 'merge-base', 'HEAD', `origin/${base}`])
+  const commits = (await run($, ['git', '-C', tree, 'log', '--format=%H%x09%an%x09%s', `${mergeBase}..HEAD`]))
+    .split('\n').filter(Boolean).map(line => {
+      const [oid = '', author = '', ...subject] = line.split('\t')
+      return { oid, author, subject: subject.join('\t') }
+    })
+  if (!commits.length) throw new Error(`${branch} has no commits that origin/${base} lacks`)
+  const files = (await run($, ['git', '-C', tree, 'diff', '--numstat', mergeBase, 'HEAD']))
+    .split('\n').filter(Boolean).map(line => {
+      const [added = '0', deleted = '0', ...path] = line.split('\t')
+      // Binary files show "-" for both counts.
+      return { path: path.join('\t'), additions: Number(added) || 0, deletions: Number(deleted) || 0 }
+    })
+  const diff = await run($, ['git', '-C', tree, 'diff', mergeBase, 'HEAD'])
+  const title = commits.length === 1 ? commits[0]!.subject : `${commits.length} commits ahead of ${base}`
+  const additions = files.reduce((sum, file) => sum + file.additions, 0)
+  const deletions = files.reduce((sum, file) => sum + file.deletions, 0)
+  const meta = {
+    branch, baseRefName: base, headRefOid: headSha, title, additions, deletions,
+    changedFiles: files.length, files, commits, isCrossRepository: false,
+  }
+  // A repo with no GitHub remote can still be reviewed; its code just isn't run.
+  const trust = await decideTrust($, root, meta).catch(() => ({ nameWithOwner: review.repoName, isTrusted: false }))
+  await patchReview($, review.key, r => ({ ...r, ...trust, title, additions, deletions }))
+  await $.fs.write(`${tree}/${INPUT_DIR}/pr.json`, JSON.stringify(meta, null, 2))
+  await $.fs.write(`${tree}/${INPUT_DIR}/pr.diff`, diff)
+  return reviewPrompt({ pr: null, branch, headSha, baseRef: base, mergeBase })
 }
 
 async function prepareAndReview($: $, key: string) {
@@ -364,7 +423,7 @@ async function debate($: $, key: string, groups: Group[]) {
     if (!roundOne.some(t => t.agent === agent)) await patchAgent($, key, agent, { status: 'waiting', activity: null })
   }
   const firstReplies = await Promise.all(roundOne.map(({ agent, mine }) =>
-    debateTurn($, key, agent, roundOnePrompt(agent, review.pr, mine, outputs, verification), mine, ['agree', 'disagree', 'unsure'], 'debate-1')))
+    debateTurn($, key, agent, roundOnePrompt(agent, targetSubject(review), mine, outputs, verification), mine, ['agree', 'disagree', 'unsure'], 'debate-1')))
   firstReplies.forEach(replies => { if (replies) items = applyRoundOne(items, replies) })
   await setDebate(d => ({ ...d, items }))
 
@@ -373,7 +432,7 @@ async function debate($: $, key: string, groups: Group[]) {
   if (roundTwo.length) {
     await setDebate(d => ({ ...d, round: 2, turn: roundTwo.length === 2 ? 'both' : roundTwo[0]!.agent }))
     const secondReplies = await Promise.all(roundTwo.map(({ agent, mine }) =>
-      debateTurn($, key, agent, roundTwoPrompt(agent, review.pr, mine, outputs, verification), mine, ['maintain', 'withdraw'], 'debate-2')))
+      debateTurn($, key, agent, roundTwoPrompt(agent, targetSubject(review), mine, outputs, verification), mine, ['maintain', 'withdraw'], 'debate-2')))
     secondReplies.forEach(replies => { if (replies) items = applyRoundTwo(items, replies) })
   }
   items = closeOpen(items)
@@ -412,13 +471,118 @@ async function finish($: $, key: string) {
   }
   await patchReview($, key, r => ({ ...r, result: { ...r.result, status: 'ready' } }))
   const review = (await getReview($, key))!
-  const claude = review.agents.claude.output!
-  const codex = review.agents.codex.output!
-  await $.fs.write(`${review.outDir}/reconciled.md`,
-    `# ${review.repoName} #${review.pr}: ${review.title}\n\n${combinedMarkdown(claude, codex, review.result.groups)}\n`)
-  await $.fs.write(`${review.outDir}/reconciled.json`,
-    JSON.stringify({ groups: review.result.groups, verify: review.verify, debate: review.debate }, null, 2))
-  await $.ui.notify(notifyText(review), { title: `Review ready: ${review.repoName} #${review.pr}` })
+  await saveResult($, review)
+  await $.ui.notify(notifyText(review), { title: `Review ready: ${review.repoName} ${targetLabel(review)}` })
+}
+
+// review.json is the whole review as the panel holds it, so a later session
+// can show it again; reconciled.md is the combined view for reading.
+async function saveResult($: $, review: Review) {
+  await $.fs.write(`${review.outDir}/review.json`, JSON.stringify(review, null, 2))
+  await $.fs.write(`${review.outDir}/reconciled.md`, combinedMarkdown(review))
+  await $.fs.write(`${review.outDir}/reconciled.json`, JSON.stringify({
+    groups: review.result.groups, isModelMatched: review.result.isModelMatched, verify: review.verify, debate: review.debate,
+  }, null, 2))
+}
+
+// ---------- saved reviews ----------
+
+async function reviewsDir($: $): Promise<string> {
+  return `${(await $.env.get('HOME')) ?? ''}/.agent-toolkit/pr-reviews`
+}
+
+async function readJson($: $, path: string): Promise<unknown> {
+  try {
+    return JSON.parse(await $.fs.read(path))
+  } catch {
+    return null
+  }
+}
+
+async function hiddenReviews($: $): Promise<string[]> {
+  const value = await $.store.get(HIDDEN_KEY)
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+}
+
+async function setHidden($: $, key: string, isHidden: boolean) {
+  const list = (await hiddenReviews($)).filter(k => k !== key)
+  await $.store.set(HIDDEN_KEY, isHidden ? [...list, key] : list)
+}
+
+// Moves the files of the last run into runs/<time>/ so a new run doesn't
+// overwrite them. The worktree stays where it is: git tracks it by path.
+async function archiveRun($: $, outDir: string) {
+  const files = (await $.fs.list(outDir).catch(() => [])).filter(entry => entry.kind === 'file')
+  if (!files.length) return
+  const at = Math.max(...files.map(file => file.mtimeMs))
+  const dest = `${outDir}/runs/${new Date(at).toISOString().slice(0, 19).replace(/:/g, '-')}`
+  await run($, ['mkdir', '-p', dest])
+  await run($, ['mv', ...files.map(file => `${outDir}/${file.name}`), dest])
+}
+
+// A review saved before review.json existed, rebuilt from each reviewer's
+// output, the combined result and the PR details in its worktree.
+async function rebuildReview($: $, repoName: string, pr: number, outDir: string): Promise<Review | null> {
+  const claude = await readJson($, `${outDir}/claude.json`)
+  const codex = await readJson($, `${outDir}/codex.json`)
+  if (!isReviewOutput(claude) || !isReviewOutput(codex)) return null
+  const combined = await readJson($, `${outDir}/reconciled.json`) as { groups?: Group[]; isModelMatched?: boolean; verify?: Verification; debate?: Debate } | null
+  const matching = await readJson($, `${outDir}/matching.json`) as { isModelMatched?: boolean } | null
+  const worktree = `${outDir}/worktree`
+  const meta = await readJson($, `${worktree}/${INPUT_DIR}/pr.json`) as { title?: string; additions?: number; deletions?: number } | null
+  const commonDir = await $.process.run(['git', '-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'])
+    .then(result => (result.exitCode === 0 ? result.stdout.trim() : ''), () => '')
+  const isReady = Boolean(combined?.groups)
+  const agentRun = (output: ReviewOutput): AgentRun => ({ ...freshRun(isReady ? 'done' : 'reviewed', null), output })
+  return {
+    key: `${repoName}#${pr}`, repoRoot: commonDir.replace(/\/\.git$/, ''), repoName, nameWithOwner: null, isTrusted: false,
+    pr, branch: null, base: null,
+    title: meta?.title ?? `PR #${pr}`, additions: meta?.additions ?? 0, deletions: meta?.deletions ?? 0,
+    worktree, outDir, prompt: null,
+    agents: { claude: agentRun(claude), codex: agentRun(codex) },
+    result: isReady
+      ? { status: 'ready', groups: combined!.groups!, isModelMatched: combined!.isModelMatched ?? matching?.isModelMatched ?? true, error: null }
+      : freshResult(),
+    verify: combined?.verify ?? freshVerify(),
+    debate: combined?.debate ?? freshDebate(),
+  }
+}
+
+// Puts reviews saved by earlier sessions back on the panel, except those
+// removed from it. A review rebuilt from older files is saved in the current
+// format, so its reconciled.md matches the panel from then on.
+async function restoreSaved($: $) {
+  const root = await reviewsDir($)
+  const hidden = new Set(await hiddenReviews($))
+  const known = new Set((await read($, reviews)).map(review => review.key))
+  const found: Review[] = []
+  for (const repo of await $.fs.list(root).catch(() => [])) {
+    if (repo.kind !== 'dir') continue
+    for (const dir of await $.fs.list(`${root}/${repo.name}`).catch(() => [])) {
+      if (dir.kind !== 'dir') continue
+      const outDir = `${root}/${repo.name}/${dir.name}`
+      const pr = Number(dir.name.match(/^pr-(\d+)$/)?.[1])
+      if (!pr) {
+        // Branch reviews only ever saved review.json, so there is nothing older to rebuild.
+        if (!dir.name.startsWith('branch-')) continue
+        const saved = await readJson($, `${outDir}/review.json`) as Review | null
+        if (saved?.branch && !known.has(saved.key) && !hidden.has(saved.key)) found.push(saved)
+        continue
+      }
+      const key = `${repo.name}#${pr}`
+      if (known.has(key) || hidden.has(key)) continue
+      const saved = await readJson($, `${outDir}/review.json`) as Review | null
+      if (saved?.key === key) {
+        found.push(saved)
+        continue
+      }
+      const rebuilt = await rebuildReview($, repo.name, pr, outDir).catch(() => null)
+      if (!rebuilt) continue
+      if (rebuilt.result.status === 'ready') await saveResult($, rebuilt)
+      found.push(rebuilt)
+    }
+  }
+  if (found.length) await update($, reviews, list => [...list, ...found])
 }
 
 // ---------- controls ----------
@@ -474,10 +638,12 @@ async function retryAgent($: $, key: string, agent: AgentName) {
   void prepareAndReview($, key)
 }
 
-// Drops a review from the panel; its saved files and worktree stay.
+// Drops a review from the panel, and keeps it off in later sessions; its
+// saved files and worktree stay.
 async function removeReview($: $, key: string) {
   const review = await getReview($, key)
   if (!review || isBusy(review) || pipelines.has(key)) return
+  await setHidden($, key, true)
   await update($, reviews, list => list.filter(r => r.key !== key))
   await update($, view, v => (v.selected === key ? { ...v, selected: null } : v))
 }
@@ -488,16 +654,27 @@ async function recombine($: $, key: string) {
   await runPipelineWhenReady($, key, true)
 }
 
-function parseArgs(args: string): { dir: string | null; prs: number[] } {
+type Args = { dir: string | null; prs: number[]; branches: string[]; base: string | null; error: string | null }
+
+function parseArgs(args: string): Args {
   const tokens = args.split(/\s+/).filter(Boolean)
-  const prs: number[] = []
-  let dir: string | null = null
-  for (const token of tokens) {
+  const parsed: Args = { dir: null, prs: [], branches: [], base: null, error: null }
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!
+    const option = token.match(/^--(branch|base)(?:=(.*))?$/)
+    if (option) {
+      const value = option[2] ?? tokens[(i += 1)]
+      if (!value || value.startsWith('--')) return { ...parsed, error: `--${option[1]} needs a branch name.` }
+      if (option[1] === 'branch') parsed.branches.push(value)
+      else parsed.base = value
+      continue
+    }
+    if (token.startsWith('--')) return { ...parsed, error: `Unknown option ${token}. Use --branch <name> or --base <branch>.` }
     const number = token.match(/^#?(\d+)$/)?.[1] ?? token.match(/\/pull\/(\d+)/)?.[1]
-    if (number) prs.push(Number(number))
-    else dir = token
+    if (number) parsed.prs.push(Number(number))
+    else parsed.dir = token
   }
-  return { dir, prs: [...new Set(prs)] }
+  return { ...parsed, prs: [...new Set(parsed.prs)], branches: [...new Set(parsed.branches)] }
 }
 
 async function changeTrust($: $, words: string[]): Promise<string> {
@@ -512,49 +689,90 @@ async function changeTrust($: $, words: string[]): Promise<string> {
     : `${repo} removed: its PRs will be reviewed without running installs, tests or builds.`
 }
 
+// The branch origin/HEAD points at, which is what a branch would merge into.
+async function defaultBase($: $, root: string): Promise<string> {
+  const head = await $.process.run(['git', '-C', root, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+  const name = head.exitCode === 0 ? head.stdout.trim().replace(/^origin\//, '') : ''
+  return name || 'main'
+}
+
+// Why a branch can't be reviewed, or null when it exists locally or on origin.
+async function branchProblem($: $, root: string, branch: string): Promise<string | null> {
+  const lastLine = (result: { stdout: string; stderr: string }) => (result.stderr || result.stdout).trim().split('\n').pop() ?? ''
+  const valid = await $.process.run(['git', '-C', root, 'check-ref-format', '--branch', branch])
+  if (valid.exitCode !== 0) return 'not a valid branch name'
+  const local = await $.process.run(['git', '-C', root, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`])
+  if (local.exitCode === 0) return null
+  const remote = await $.process.run(['git', '-C', root, 'ls-remote', '--exit-code', '--heads', 'origin', branch], { timeoutMs: 60_000 })
+  if (remote.exitCode === 0) return null
+  return remote.exitCode === 2 ? 'no such branch here or on origin' : lastLine(remote)
+}
+
+type Target = { pr: number; branch: null; base: null } | { pr: null; branch: string; base: string }
+
 async function startReviews($: $, args: string): Promise<string> {
   const words = args.split(/\s+/).filter(Boolean)
   if (words[0] === 'trust' || words[0] === 'untrust') return changeTrust($, words)
-  const { dir, prs } = parseArgs(args)
-  if (!prs.length) return 'Name at least one PR number: /review-prs [repo path] 19 22'
+  const { dir, prs, branches, base, error } = parseArgs(args)
+  if (error) return error
+  if (!prs.length && !branches.length) {
+    return 'Name at least one PR number or branch: /review-prs [repo path] 19 22, or /review-prs --branch my-branch'
+  }
   const home = (await $.env.get('HOME')) ?? ''
   const target = dir ? dir.replace(/^~(?=\/|$)/, home) : (await $.session.repo())?.root ?? await $.session.cwd()
   const root = await run($, ['git', '-C', target, 'rev-parse', '--show-toplevel'])
   const repoName = root.split('/').pop() ?? root
   const startedAt = await $.clock.now()
+  const baseBranch = branches.length ? base ?? await defaultBase($, root) : null
 
-  const started: number[] = []
-  const skipped: number[] = []
+  const targets: Target[] = [
+    ...prs.map((pr): Target => ({ pr, branch: null, base: null })),
+    ...branches.map((branch): Target => ({ pr: null, branch, base: baseBranch! })),
+  ]
+  const started: string[] = []
+  const skipped: string[] = []
   const missing: string[] = []
-  for (const pr of prs) {
-    const key = `${repoName}#${pr}`
+  for (const each of targets) {
+    const label = targetLabel(each)
+    const key = each.pr !== null ? `${repoName}#${each.pr}` : `${repoName}:${each.branch}`
     const existing = await getReview($, key)
     if (existing && isBusy(existing)) {
-      skipped.push(pr)
+      skipped.push(label)
       continue
     }
-    const found = await $.process.run(['gh', 'pr', 'view', String(pr), '--json', 'number'], { cwd: root, timeoutMs: 60_000 })
-    if (found.exitCode !== 0) {
-      missing.push(`#${pr} (${(found.stderr || found.stdout).trim().split('\n').pop() ?? ''})`)
-      continue
+    if (each.pr !== null) {
+      const found = await $.process.run(['gh', 'pr', 'view', String(each.pr), '--json', 'number'], { cwd: root, timeoutMs: 60_000 })
+      if (found.exitCode !== 0) {
+        missing.push(`${label} (${(found.stderr || found.stdout).trim().split('\n').pop() ?? ''})`)
+        continue
+      }
+    } else {
+      const problem = await branchProblem($, root, each.branch)
+      if (problem) {
+        missing.push(`${label} (${problem})`)
+        continue
+      }
     }
-    const outDir = `${home}/.agent-toolkit/pr-reviews/${repoName}/pr-${pr}`
+    const outDir = `${await reviewsDir($)}/${repoName}/${each.pr !== null ? `pr-${each.pr}` : branchSlug(each.branch)}`
+    await archiveRun($, outDir)
+    await setHidden($, key, false)
     const review: Review = {
-      key, repoRoot: root, repoName, nameWithOwner: null, isTrusted: false, pr, title: 'loading…', additions: 0, deletions: 0,
+      key, repoRoot: root, repoName, nameWithOwner: null, isTrusted: false, ...each, title: 'loading…', additions: 0, deletions: 0,
       worktree: `${outDir}/worktree`, outDir, prompt: null,
       agents: { claude: freshRun('preparing', startedAt), codex: freshRun('preparing', startedAt) },
       result: freshResult(), verify: freshVerify(), debate: freshDebate(),
     }
     AGENTS.forEach(agent => stopped.delete(runId(key, agent)))
     await update($, reviews, list => [...list.filter(r => r.key !== key), review])
-    started.push(pr)
+    started.push(label)
     void prepareAndReview($, key)
   }
   if (started.length) startTicker($)
 
   const parts = []
-  if (started.length) parts.push(`Reviewing ${started.map(n => `#${n}`).join(', ')} in ${repoName} with Claude and Codex.`)
-  if (skipped.length) parts.push(`Already running: ${skipped.map(n => `#${n}`).join(', ')}.`)
+  if (started.length) parts.push(`Reviewing ${started.join(', ')} in ${repoName} with Claude and Codex.`)
+  if (branches.length && started.some(label => label.startsWith('⎇'))) parts.push(`Branches are compared with origin/${baseBranch}.`)
+  if (skipped.length) parts.push(`Already running: ${skipped.join(', ')}.`)
   if (missing.length) parts.push(`Not found in ${repoName}: ${missing.join(', ')}.`)
   return parts.join(' ')
 }
@@ -566,6 +784,8 @@ function withDefaults(review: Review): Review {
     ...review,
     nameWithOwner: saved.nameWithOwner ?? null,
     isTrusted: saved.isTrusted ?? false,
+    branch: saved.branch ?? null,
+    base: saved.base ?? null,
     verify: saved.verify ?? freshVerify(),
     debate: saved.debate ?? freshDebate(),
   }
@@ -595,8 +815,9 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'review-prs',
-      description: 'Review PRs with Claude and Codex side by side: /review-prs [repo path] <PR numbers>, or /review-prs trust owner/repo',
+      description: 'Review PRs with Claude and Codex side by side: /review-prs [repo path] <PR numbers> [--branch <name>] [--base <branch>], or /review-prs trust owner/repo',
     })
+    await restoreSaved($)
     const endedAt = await $.clock.now()
     await update($, reviews, list => list.map(review => markInterrupted(withDefaults(review), endedAt)))
     return next(e)

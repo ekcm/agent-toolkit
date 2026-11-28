@@ -203,56 +203,6 @@ function where(f: Finding): string {
   return `\`${f.file}:${f.line}${f.end_line && f.end_line !== f.line ? `-${f.end_line}` : ''}\``
 }
 
-function findingBlock(f: Finding, who: string): string {
-  const fix = f.suggestion ? `\n  *Fix:* ${f.suggestion}` : ''
-  return `- **${who}** (${f.severity}, ${where(f)}): ${f.explanation}${fix}`
-}
-
-const HEADINGS: Record<Group['kind'], string> = {
-  conflict: '✗ Conflicts',
-  agree: '⇄ Both agree',
-  claude: '◐ Claude only',
-  codex: '◑ Codex only',
-}
-
-export function combinedMarkdown(claude: ReviewOutput, codex: ReviewOutput, groups: Group[]): string {
-  const lookup = (list: Finding[], ids: string[]) => ids.map(id => list.find(f => f.id === id)!).filter(Boolean)
-  const important = groups.filter(g => g.severity !== 'minor')
-  const minor = groups.filter(g => g.severity === 'minor')
-  const out: string[] = [
-    `**Claude:** ${claude.verdict.replace('_', ' ')} · ${claude.findings.length} findings  `,
-    `**Codex:** ${codex.verdict.replace('_', ' ')} · ${codex.findings.length} findings`,
-  ]
-
-  for (const kind of ['conflict', 'agree', 'claude', 'codex'] as const) {
-    const section = important.filter(g => g.kind === kind)
-    if (!section.length) continue
-    out.push('', `### ${HEADINGS[kind]} (${section.length})`)
-    for (const g of section) {
-      const cs = lookup(claude.findings, g.claude)
-      const xs = lookup(codex.findings, g.codex)
-      const title = (cs[0] ?? xs[0])?.title ?? ''
-      out.push('', `**${title}**`)
-      cs.forEach(f => out.push(findingBlock(f, `Claude ${f.id}`)))
-      xs.forEach(f => out.push(findingBlock(f, `Codex ${f.id}`)))
-      if (g.conflictNote) out.push(`- **${cs.length ? 'Codex' : 'Claude'} checked this and found it fine:** ${g.conflictNote}`)
-    }
-  }
-
-  if (minor.length) {
-    out.push('', `### Minor (${minor.length})`)
-    for (const g of minor) {
-      const cs = lookup(claude.findings, g.claude)
-      const xs = lookup(codex.findings, g.codex)
-      const f = cs[0] ?? xs[0]
-      if (!f) continue
-      const who = [cs.length ? `Claude ${g.claude.join(', ')}` : '', xs.length ? `Codex ${g.codex.join(', ')}` : ''].filter(Boolean).join(' + ')
-      out.push(`- ${f.title} — ${where(f)} *(${who}${g.kind === 'conflict' ? '; the other found it fine' : ''})*`)
-    }
-  }
-  return out.join('\n')
-}
-
 export function reviewMarkdown(output: ReviewOutput): string {
   const out: string[] = [`**Verdict:** ${output.verdict.replace('_', ' ')}`, '', output.summary]
   for (const severity of ['critical', 'major', 'minor'] as const) {

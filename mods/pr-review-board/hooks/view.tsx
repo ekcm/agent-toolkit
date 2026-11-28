@@ -4,9 +4,12 @@
 import type { EngineInterface, RenderChildren } from 'claude-code'
 
 import type {
-  AgentName, AgentRun, AgentStatus, BoardTab, DebateItem, Finding, Group, Review, ReviewOutput, Severity, VerifyStep,
+  AgentName, AgentRun, AgentStatus, BoardTab, Review, ReviewOutput, Severity, VerifyStep,
 } from '../types'
+import { entries, MATCHED_BY_LINE, RANK, SECTION_ORDER, SECTION_TITLE, where } from './combined'
+import type { Entry, Section } from './combined'
 import { AGENT_NAMES, debateCounts, other } from './debate'
+import { targetLabel } from './target'
 
 type Elements = ReturnType<EngineInterface['ui']['resolve']>
 type Tone = 'success' | 'error' | 'warning' | 'claude' | 'suggestion' | 'subtle'
@@ -30,11 +33,6 @@ const STEP_COLOR: Record<VerifyStep['status'], Tone> = { pending: 'subtle', runn
 function clock(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000))
   return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`
-}
-
-function where(f: Finding): string {
-  if (f.line === null) return f.file
-  return `${f.file}:${f.line}${f.end_line && f.end_line !== f.line ? `-${f.end_line}` : ''}`
 }
 
 function severityPieces(output: ReviewOutput): Piece[] {
@@ -195,7 +193,7 @@ export function Board(props: BoardProps) {
   if (!reviews.length) {
     return (
       <Box flexDirection="column">
-        <Text dimColor>No reviews yet. Run /review-prs 19 22 inside a repo, or /review-prs ~/path/to/repo 19.</Text>
+        <Text dimColor>No reviews yet. Run /review-prs 19 22 inside a repo, /review-prs ~/path/to/repo 19, or /review-prs --branch my-branch for a branch with no PR.</Text>
         <Button key="close" hotkey="x" role="dismiss" onPress={props.onClose}>close</Button>
       </Box>
     )
@@ -208,7 +206,7 @@ export function Board(props: BoardProps) {
         return (
           <Box key={review.key} flexDirection="column" marginBottom={1}>
             <Button key={`open-${review.key}`} plain hotkey={index < 9 ? String(index + 1) : undefined} onPress={() => props.onOpen(review.key)}>
-              {`#${review.pr} `}<Text bold>{review.title}</Text>
+              {`${targetLabel(review)} `}<Text bold>{review.title}</Text>
               <Text dimColor>{`  ${review.nameWithOwner ?? review.repoName}  +${review.additions} −${review.deletions}`}</Text>
             </Button>
             {AGENTS.map(agent => {
@@ -247,7 +245,7 @@ export function Board(props: BoardProps) {
           </Box>
         )
       })}
-      <Text dimColor>Open a PR's results: click its title, or ctrl+x tab to focus this panel and press its number. Saved in ~/.agent-toolkit/pr-reviews.</Text>
+      <Text dimColor>Open a review's results: click its title, or ctrl+x tab to focus this panel and press its number. Saved in ~/.agent-toolkit/pr-reviews.</Text>
       <Button key="close" hotkey="x" role="dismiss" onPress={props.onClose}>close</Button>
     </Box>
   )
@@ -255,74 +253,8 @@ export function Board(props: BoardProps) {
 
 // ---------- one PR's results ----------
 
-type Section = 'disputed' | 'conflict' | 'agree' | 'one-sided' | 'withdrawn'
-
-type Entry = {
-  section: Section
-  severity: Severity
-  source: 'Both' | 'Claude' | 'Codex'
-  note: string | null
-  title: string
-  place: string
-  lines: Array<{ who: string; whoColor: Tone; text: string }>
-}
-
-const SECTION_TITLE: Record<Section, { text: string; color: Tone }> = {
-  disputed: { text: '⚔ Still disputed after the debate', color: 'error' },
-  conflict: { text: '✗ Conflicts', color: 'error' },
-  agree: { text: '⇄ Both agree', color: 'success' },
-  'one-sided': { text: 'One reviewer only', color: 'warning' },
-  withdrawn: { text: '↩ Withdrawn in the debate', color: 'subtle' },
-}
-const SECTION_ORDER: Section[] = ['disputed', 'conflict', 'agree', 'one-sided', 'withdrawn']
-const RANK: Record<Severity, number> = { critical: 3, major: 2, minor: 1 }
-
-function itemFor(group: Group, items: DebateItem[]): DebateItem | undefined {
-  return items.find(item => (item.author === 'claude' ? group.claude : group.codex).includes(item.findingIds[0] ?? ''))
-}
-
-function entries(review: Review): Entry[] {
-  const outputs = { claude: review.agents.claude.output!, codex: review.agents.codex.output! }
-  const list: Entry[] = []
-  for (const group of review.result.groups) {
-    const found = [
-      ...group.claude.map(id => ({ agent: 'claude' as const, f: outputs.claude.findings.find(x => x.id === id) })),
-      ...group.codex.map(id => ({ agent: 'codex' as const, f: outputs.codex.findings.find(x => x.id === id) })),
-    ].filter((x): x is { agent: AgentName; f: Finding } => Boolean(x.f))
-    const first = found[0]
-    if (!first) continue
-    const item = itemFor(group, review.debate.items)
-    const author: AgentName = group.claude.length ? 'claude' : 'codex'
-    let section: Section = group.kind === 'agree' ? 'agree' : group.kind === 'conflict' ? 'conflict' : 'one-sided'
-    let note: string | null = null
-    if (item?.resolution === 'confirmed') {
-      section = 'agree'
-      note = `confirmed by ${AGENT_NAMES[other(author)]} in the debate`
-    } else if (item?.resolution === 'disputed') section = 'disputed'
-    else if (item?.resolution === 'withdrawn') section = 'withdrawn'
-
-    const lines: Entry['lines'] = found.map(({ agent, f }) => ({
-      who: `${AGENT_NAMES[agent]} ${f.id}`, whoColor: SOURCE_COLOR[AGENT_NAMES[agent]]!,
-      text: `${f.explanation}${f.suggestion ? `  Fix: ${f.suggestion}` : ''}`,
-    }))
-    if (group.conflictNote) {
-      lines.push({ who: `${AGENT_NAMES[other(author)]} judged fine`, whoColor: SOURCE_COLOR[AGENT_NAMES[other(author)]]!, text: group.conflictNote })
-    }
-    if (item?.response) {
-      const responder = AGENT_NAMES[other(item.author)]
-      lines.push({ who: `${responder}, debate 1`, whoColor: SOURCE_COLOR[responder]!, text: `${item.response.stance}: ${item.response.evidence}` })
-    }
-    if (item?.rebuttal) {
-      const writer = AGENT_NAMES[item.author]
-      lines.push({ who: `${writer}, debate 2`, whoColor: SOURCE_COLOR[writer]!, text: `${item.rebuttal.stance}: ${item.rebuttal.evidence}` })
-    }
-    list.push({
-      section, severity: group.severity, note,
-      source: group.kind === 'agree' || item?.resolution === 'confirmed' ? 'Both' : AGENT_NAMES[author] as 'Claude' | 'Codex',
-      title: first.f.title, place: where(first.f), lines,
-    })
-  }
-  return list.sort((a, b) => SECTION_ORDER.indexOf(a.section) - SECTION_ORDER.indexOf(b.section) || RANK[b.severity] - RANK[a.severity])
+const SECTION_COLOR: Record<Section, Tone> = {
+  disputed: 'error', conflict: 'error', agree: 'success', 'one-sided': 'warning', withdrawn: 'subtle',
 }
 
 function EntryView({ elements, entry }: { elements: Elements; entry: Entry }) {
@@ -339,7 +271,7 @@ function EntryView({ elements, entry }: { elements: Elements; entry: Entry }) {
       </Text>
       {entry.lines.map(line => (
         <Box paddingLeft={2}>
-          <Text wrap="wrap" dimColor={isDim}><Text color={line.whoColor}>{`${line.who}: `}</Text>{line.text}</Text>
+          <Text wrap="wrap" dimColor={isDim}><Text color={SOURCE_COLOR[AGENT_NAMES[line.agent]]}>{`${line.who}: `}</Text>{line.text}</Text>
         </Box>
       ))}
     </Box>
@@ -360,13 +292,13 @@ function CombinedView({ elements, review }: { elements: Elements; review: Review
       </Text>
       {review.verify.status !== 'pending' && <Pieces elements={elements} pieces={[{ text: 'Verify  ', bold: true }, ...verifyPieces(review, 0)]} />}
       {review.debate.status === 'skipped' && <Text dimColor>{`Debate: ${review.debate.note ?? 'skipped'}`}</Text>}
-      {!review.result.isModelMatched && <Text color="warning">Matched by line only, with no conflict check: the matching step did not answer. Press recombine on the board to try again.</Text>}
+      {!review.result.isModelMatched && <Text color="warning">{`${MATCHED_BY_LINE} Press recombine on the board to try again.`}</Text>}
       {SECTION_ORDER.map(section => {
         const inSection = all.filter(e => e.section === section)
         if (!inSection.length) return null
         return (
           <Box key={section} flexDirection="column" marginTop={1}>
-            <Text color={SECTION_TITLE[section].color} bold>{`${SECTION_TITLE[section].text} (${inSection.length})`}</Text>
+            <Text color={SECTION_COLOR[section]} bold>{`${SECTION_TITLE[section]} (${inSection.length})`}</Text>
             {inSection.map(entry => <EntryView elements={elements} entry={entry} />)}
           </Box>
         )
@@ -432,7 +364,7 @@ export function Detail({ elements, review, tab, onBack, onTab, onClose }: Detail
         ))}
         <Button key="close" hotkey="x" role="dismiss" onPress={onClose}>close</Button>
       </Box>
-      <Text bold>{`${review.nameWithOwner ?? review.repoName} #${review.pr}: ${review.title}`}</Text>
+      <Text bold>{`${review.nameWithOwner ?? review.repoName} ${targetLabel(review)}: ${review.title}`}</Text>
       <Text dimColor>1 Combined · 2 Claude · 3 Codex · b back · x close (ctrl+x tab focuses the panel first)</Text>
       <Box marginTop={1} flexDirection="column">
         {tab === 'combined'

@@ -94,6 +94,7 @@ It needs `gh` logged in, the `claude` and `codex` CLIs on your `PATH`, and the `
 | Command                            | What it does                                                                       |
 | ---------------------------------- | ---------------------------------------------------------------------------------- |
 | `/review-prs ~/path/to/repo 19 22` | Review PRs 19 and 22 of that repo (inside the repo, `/review-prs 19 22` is enough) |
+| `/review-prs --branch my-branch`   | Review a branch that has no PR yet, against the repo's default branch (`--base other` to change it); can be mixed with PR numbers |
 | `/review-prs`                      | Open the panel                                                                     |
 | `/review-prs trust owner/repo`     | Let PRs of a repo you don't own run their install, tests and build                 |
 | `/review-prs untrust owner/repo`   | Undo that; `/review-prs trust` lists the approved repos                            |
@@ -104,11 +105,12 @@ Using the panel:
 - Press ctrl+x tab to focus the panel, then a PR's number key to open its results (or click its title). Inside a PR, `1` shows the combined result, `2` Claude's review and `3` Codex's; `b` goes back.
 - `x` (or `close`) closes the panel. Reviews keep running while it is closed, and `/review-prs` opens it again.
 - Each row has `cancel` and `retry` per reviewer, `recombine` to redo the combine, verify and debate from the saved reviews, and `remove` to drop a finished review from the panel (its files stay).
-- A PR number the repo doesn't have is reported in the command's reply and not added. Running a PR again after it finished starts a fresh review and overwrites its saved results.
+- A PR number the repo doesn't have, or a branch that exists neither locally nor on origin, is reported in the command's reply and not added. Running a PR again after it finished starts a fresh review and overwrites its saved results.
 
 What it touches:
 
 - Each PR is checked out as a detached worktree at `~/.agent-toolkit/pr-reviews/<repo>/pr-<n>/worktree`, fetched into `refs/pr-review/<n>` of your local clone. Your own checkout and uncommitted changes are left alone.
+- A branch is reviewed at its committed head, pinned in `refs/pr-review/branch-<name>` and checked out at `~/.agent-toolkit/pr-reviews/<repo>/branch-<name>/worktree` (slashes in the name become `-`). The local branch is used when there is one, so commits you haven't pushed are included; otherwise it is fetched from origin. Uncommitted changes are not reviewed. Its diff is taken against the merge-base with `origin/<base>`, and no `gh` call is needed, though verification still uses `gh` to check the repo is yours and is skipped without it.
 - Both reviewers and the debate are read-only. Verification runs the PR's code, so it runs only for your own repos or ones you approved, and never for a branch from someone else's fork.
 - Reviews, logs and the combined result (`reconciled.md`) are saved in `~/.agent-toolkit/pr-reviews/<repo>/pr-<n>/`, next to the worktree. To remove a review's worktree and ref:
 

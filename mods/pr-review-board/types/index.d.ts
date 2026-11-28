@@ -115,7 +115,11 @@ export type Review = {
   repoName: string
   nameWithOwner: string | null
   isTrusted: boolean
-  pr: number
+  // The PR under review, or null for a branch review.
+  pr: number | null
+  // A branch review's branch and the base branch it is compared with; null for a PR.
+  branch: string | null
+  base: string | null
   title: string
   additions: number
   deletions: number

@@ -74,14 +74,14 @@ This is read-only. Do not create, modify or delete files, and do not run install
 Return only JSON matching the provided schema, one response per item.`
 
 export function roundOnePrompt(
-  agent: AgentName, pr: number, items: DebateItem[], outputs: Record<AgentName, ReviewOutput>, verification: string,
+  agent: AgentName, subject: string, items: DebateItem[], outputs: Record<AgentName, ReviewOutput>, verification: string,
 ): string {
   const author = AGENT_NAMES[other(agent)]
   const blocks = items.map(item => {
     const conflict = item.isConflict && item.conflictNote ? `\n   You checked this area earlier and judged it fine: "${item.conflictNote}"` : ''
     return `${item.id}:\n${describe(item, outputs)}${conflict}`
   })
-  return `Earlier you reviewed pull request #${pr} in this repository, independently of another reviewer (${author}). ${author} raised the findings below, which you either did not raise or judged fine. Check each one against the code and the verification results, then respond.
+  return `Earlier you reviewed ${subject} in this repository, independently of another reviewer (${author}). ${author} raised the findings below, which you either did not raise or judged fine. Check each one against the code and the verification results, then respond.
 
 Verification results (run by the review tool in this worktree; full logs in .review-input/verify/):
 ${verification}
@@ -98,13 +98,13 @@ ${RULES}`
 }
 
 export function roundTwoPrompt(
-  agent: AgentName, pr: number, items: DebateItem[], outputs: Record<AgentName, ReviewOutput>, verification: string,
+  agent: AgentName, subject: string, items: DebateItem[], outputs: Record<AgentName, ReviewOutput>, verification: string,
 ): string {
   const responder = AGENT_NAMES[other(agent)]
   const blocks = items.map(item =>
     `${item.id}:\n${describe(item, outputs)}\n   ${responder} disagreed: ${item.response?.evidence ?? ''}`,
   )
-  return `Earlier you reviewed pull request #${pr} in this repository. Another reviewer (${responder}) checked the findings of yours below and disagreed. Read its evidence, re-check the code and the verification results, and decide.
+  return `Earlier you reviewed ${subject} in this repository. Another reviewer (${responder}) checked the findings of yours below and disagreed. Read its evidence, re-check the code and the verification results, and decide.
 
 Verification results (run by the review tool in this worktree; full logs in .review-input/verify/):
 ${verification}

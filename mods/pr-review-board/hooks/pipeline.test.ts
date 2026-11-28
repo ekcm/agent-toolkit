@@ -30,7 +30,7 @@ describe('debateItems', () => {
   })
 
   test('a conflict carries the other agent\'s judgement into the prompt', async () => {
-    const prompt = roundOnePrompt('codex', 19, items.filter(i => i.author === 'claude'), { claude: output(['F2', 'F3']), codex: output(['F5']) }, 'Not run.')
+    const prompt = roundOnePrompt('codex', 'pull request #19', items.filter(i => i.author === 'claude'), { claude: output(['F2', 'F3']), codex: output(['F5']) }, 'Not run.')
     expect(prompt).toContain('You checked this area earlier and judged it fine: "Error handling: falls back correctly"')
     expect(prompt).toContain('Claude raised the findings below')
   })
@@ -60,7 +60,7 @@ describe('resolving the debate', () => {
 
   test('round 2 prompt quotes the other agent\'s objection', async () => {
     const one = applyRoundOne(items, new Map([['D1', reply('disagree')]]))
-    const prompt = roundTwoPrompt('claude', 19, one.filter(i => i.id === 'D1'), { claude: output(['F1', 'F2']), codex: output(['F3', 'F4']) }, 'Not run.')
+    const prompt = roundTwoPrompt('claude', 'pull request #19', one.filter(i => i.id === 'D1'), { claude: output(['F1', 'F2']), codex: output(['F3', 'F4']) }, 'Not run.')
     expect(prompt).toContain('Codex disagreed: because disagree')
   })
 
